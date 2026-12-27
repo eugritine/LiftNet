@@ -14,7 +14,7 @@ import numpy as np
 from PIL import Image
 import torch
 
-from optimization import MicrobatchGraph, TrainingConfig, make_optimizer, sampling_plan
+from liftnet.optimization import MicrobatchGraph, TrainingConfig, make_optimizer, sampling_plan
 
 
 def sha256(path: Path) -> str:
