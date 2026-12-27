@@ -1,4 +1,4 @@
-"""Compute Table 4 from per-image validation counts across the three seeds."""
+"""Compute the validation results from per-image counts across three seeds."""
 
 import argparse
 from collections import defaultdict
@@ -39,8 +39,8 @@ def scores(path):
             if int(row["small"]):
                 values["small_recall"].append(Fraction(int(row["found"]), int(row["small"])))
 
-    if len(samples) != 10 or "LiftNet" not in samples:
-        raise ValueError("Expected ten methods including LiftNet")
+    if len(samples) != 9 or "LiftNet" not in samples:
+        raise ValueError("Expected nine methods including LiftNet")
     for method, records in samples.items():
         if records != expected or len(measures[method]["small_recall"]) != 4 * len(SEEDS):
             raise ValueError(f"Incomplete validation counts for {method}")
@@ -54,18 +54,30 @@ def render(results):
         return sum(direction * (row[field] - score) >= 0 for row in results.values())
 
     lines = [
-        "## Table 4. Tomato leaf lesion segmentation on PlantSeg and DADLPTL",
+        '<div align="center">',
         "",
-        "Mean validation scores (%) over three seeds (17, 29, 43). "
-        "The first four metrics use PlantSeg. The false positive rate (FPR) "
-        "measures the fraction of healthy leaf pixels classified as lesions on DADLPTL.",
+        "# LiftNet",
+        "",
+        "**Fine-grained lesion segmentation in tomato leaf images**",
+        "",
+        "</div>",
+        "",
+        "## Validation results",
+        "",
+        "This table compares **LiftNet** with eight other segmentation models. "
+        "Scores are percentages averaged over three training runs (seeds 17, 29, and 43).",
+        "",
+        "We measured Dice, IoU, and boundary F1 on **42 PlantSeg validation images** "
+        "and small-lesion recall on the four images containing small lesions. "
+        "On **26 DADLPTL validation images**, the false positive rate (FPR) measures the "
+        "fraction of healthy leaf pixels classified as lesions.",
         "",
         "| Method | Dice ↑ | IoU ↑ | Boundary F1 ↑ | Small-lesion recall ↑ | Healthy-pixel FPR ↓ |",
         "|---|---:|---:|---:|---:|---:|",
     ]
     order = sorted((m for m in results if m != "LiftNet"), key=lambda m: -results[m]["dice"])
     for method in [*order, "LiftNet"]:
-        cells = ["**LiftNet (ours)**" if method == "LiftNet" else method]
+        cells = ["**LiftNet**" if method == "LiftNet" else method]
         for field in COLUMNS:
             precision = 4 if field == "healthy" else 3
             text = f"{float(results[method][field]):.{precision}f}"
