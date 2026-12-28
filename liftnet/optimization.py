@@ -1,22 +1,10 @@
 """Training schedule, deep supervision, and CUDA graph replay for LiftNet."""
 
-from dataclasses import dataclass
-
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-
-@dataclass(frozen=True)
-class TrainingConfig:
-    image_size: int = 352
-    epochs: int = 20
-    batch: int = 12
-    microbatch: int = 6
-    lr: float = 1e-3
-    pretrained_lr: float = 1e-4
-    decay: float = 1e-4
-    threshold: float = 0.5
+from .config import TrainingConfig
 
 
 def sampling_plan(count: int, seed: int, config: TrainingConfig) -> torch.Tensor:

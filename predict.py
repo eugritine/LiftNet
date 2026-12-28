@@ -1,107 +1,40 @@
-"""Run LiftNet on one RGB image or a validation split."""
+"""Segment a photograph or score a validation split with LiftNet."""
 
 import argparse
 from contextlib import nullcontext
+import csv
+import hashlib
 from io import BytesIO
-import json
 import os
 from pathlib import Path
 from statistics import fmean
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 import cv2
 import numpy as np
-from PIL import Image
-import torch
+from PIL import Image, ImageOps
 
-from liftnet import build
-from liftnet.optimization import TrainingConfig
-from train import batch, sha256
-
-
-def inputs(data, rows):
-    for row in rows:
-        path = Path(row["image"])
-        if row["split"] != "val" or path.is_absolute() or ".." in path.parts:
-            raise ValueError(f"Invalid validation entry: {path}")
-        source = data / "raw" / path
-        if sha256(source) != row["sha256"]:
-            raise ValueError(f"Image checksum mismatch: {path}")
-        yield source
+from liftnet.config import TrainingConfig
+from liftnet.data import batch, letterbox, load_images, read_split, sha256
+from liftnet.metrics import Annotation
 
 
 def encode(paths, size, device):
-    pixels = np.zeros((len(paths), size, size, 3), dtype=np.uint8)
-    padding = np.full((len(paths), size, size), 255, dtype=np.uint8)
-    shapes, boxes = [], []
-    for i, path in enumerate(paths):
-        with Image.open(path) as image:
-            shapes.append(image.size)
-            w, h = (max(1, round(k * size / max(image.size))) for k in image.size)
-            x, y = (size - w) // 2, (size - h) // 2
-            boxes.append((x, y, w, h))
-            pixels[i, y:y+h, x:x+w] = image.convert("RGB").resize((w, h), Image.Resampling.BILINEAR)
-            padding[i, y:y+h, x:x+w] = 0
-    images = torch.as_tensor(pixels, device=device)
-    labels = torch.as_tensor(padding, device=device)
-    normalized, _, _ = batch((images, labels, boxes), slice(None))
-    return normalized, boxes, shapes
-
-
-def boundary(mask):
-    binary = mask.astype(np.uint8)
-    eroded = cv2.erode(binary, np.ones((3, 3), np.uint8),
-                       borderType=cv2.BORDER_CONSTANT, borderValue=0)
-    return binary - eroded
-
-
-class Annotation:
-    """Native lesion components and boundary tolerance shared across runs."""
-
-    def __init__(self, mask, value, domain):
-        if mask.ndim != 2 or (domain == "dad" and value != 170):
-            raise ValueError("Invalid annotation or lesion class")
-        self.target = mask == value
-        self.healthy = mask == 255 if domain == "dad" else None
-        self.positive = int(self.target.sum())
-        if not self.positive:
-            raise ValueError("Expected a lesion-positive validation image")
-        count, components, stats, _ = cv2.connectedComponentsWithStats(
-            self.target.astype(np.uint8), connectivity=8)
-        self.labels = components[self.target]
-        areas = stats[1:count, cv2.CC_STAT_AREA].astype(np.int64)
-        length = max(mask.shape)
-        self.small = areas * 512**2 < 64 * length**2
-        self.areas = areas[self.small]
-        radius = max(1, round(2 * length / 512))
-        y, x = np.ogrid[-radius:radius + 1, -radius:radius + 1]
-        self.disk = (x*x + y*y <= radius**2).astype(np.uint8)
-        self.edge = boundary(self.target)
-        self.near = cv2.dilate(self.edge, self.disk)
-
-    def score(self, pred):
-        overlap = pred[self.target]
-        hits = np.bincount(self.labels[overlap], minlength=len(self.small) + 1)[1:]
-        found = int(np.count_nonzero(2 * hits[self.small] >= self.areas))
-        tp = int(overlap.sum())
-        total = self.positive + int(pred.sum())
-        edge = boundary(pred)
-        a = int(np.count_nonzero(edge & self.near))
-        b = int(np.count_nonzero(self.edge & cv2.dilate(edge, self.disk)))
-        denom = a * int(self.edge.sum()) + b * int(edge.sum())
-        healthy = None
-        if self.healthy is not None and self.healthy.any():
-            healthy = float(pred[self.healthy].mean())
-        return dict(dice=2*tp/total, iou=tp/(total-tp), bf1=2*a*b/denom if denom else 0.,
-                    recall=tp/self.positive, small_recall=found/len(self.areas) if len(self.areas) else None,
-                    healthy=healthy)
+    data, sizes = load_images(paths, size, device)
+    normalized, _, _ = batch(data, slice(None))
+    return normalized, data[2], sizes
 
 
 def annotation(row, data, labels):
     if labels:
         name = f"{int(row['id'].split('_')[-1])}_label.png"
-        member = name if name in labels.namelist() else f"Labeled Images/{name}"
-        with Image.open(BytesIO(labels.read(member))) as image:
+        member = next((p for p in labels.namelist() if Path(p).name.lower() == name), None)
+        if member is None:
+            raise ValueError(f"{name} is missing from {labels.filename}")
+        payload = labels.read(member)
+        if "native_mask_sha256" in row and hashlib.sha256(payload).hexdigest() != row["native_mask_sha256"]:
+            raise ValueError(f"Checksum mismatch for {member} in {labels.filename}")
+        with Image.open(BytesIO(payload)) as image:
             return Annotation(np.array(image.getchannel(0)), row["value"], "dad")
     with Image.open(data / "raw" / row["mask"]) as image:
         return Annotation(np.array(image), row["value"], "plant")
@@ -122,15 +55,17 @@ def summary(label, records):
     print(label, *parts, flush=True)
 
 
-@torch.no_grad()
 def predict(weights, paths, device):
+    import torch
+    from liftnet import build
+
     model = build()
     checkpoint = torch.load(weights, map_location="cpu", weights_only=True)
     model.load_state_dict(checkpoint["state"], strict=True)
     model.to(device).eval()
     step = TrainingConfig.microbatch if device == "cuda" else 1
     predictions = []
-    with torch.autocast(device, dtype=torch.bfloat16, enabled=device == "cuda"):
+    with torch.no_grad(), torch.autocast(device, dtype=torch.bfloat16, enabled=device == "cuda"):
         for start in range(0, len(paths), step):
             x, boxes, sizes = encode(paths[start:start + step], TrainingConfig.image_size, device)
             p = model(x).float().sigmoid().cpu().numpy()
@@ -140,58 +75,126 @@ def predict(weights, paths, device):
     return predictions
 
 
+def load_predictions(path, ids, sizes, *, image_sha256=None):
+    """Check the correspondence between saved maps and the supplied images."""
+    side = TrainingConfig.image_size
+    with np.load(path, allow_pickle=False) as archive:
+        p, boxes = archive["p"], archive["boxes"]
+        if image_sha256 is not None:
+            # A single file can come from any position in a validation archive.
+            hashes = archive["image_sha256"].tolist() if "image_sha256" in archive else []
+            if image_sha256 not in hashes or len(hashes) != len(p):
+                raise ValueError(f"No saved prediction for this photograph in {path}")
+            index = hashes.index(image_sha256)
+            p, boxes = p[[index]], boxes[[index]]
+        elif "ids" in archive and archive["ids"].tolist() != ids:
+            raise ValueError(f"Image IDs or order differ from {path}")
+    if p.shape != (len(ids), side, side) or not 0 <= p.min() <= p.max() <= 1:
+        raise ValueError(f"Invalid probability maps in {path}")
+    expected = [letterbox(size, side) for size in sizes]
+    if not np.issubdtype(boxes.dtype, np.integer) or not np.array_equal(boxes, expected):
+        raise ValueError(f"Invalid crop boxes in {path}")
+    return list(zip(p.astype(np.float32, copy=False), boxes, sizes))
+
+
+def segment(args):
+    with Image.open(args.image) as source:
+        image = ImageOps.exif_transpose(source).convert("RGB")
+    if args.weights:
+        p, box, size = predict(args.weights[0], [args.image], args.device)[0]
+    else:
+        p, box, size = load_predictions(
+            args.predictions[0], [args.image.stem], [image.size], image_sha256=sha256(args.image)
+        )[0]
+
+    mask = Image.fromarray(restore(p, box, size).astype(np.uint8) * 255)
+    overlay = Image.blend(image, Image.new("RGB", size, (247, 78, 42)), 0.58)
+    folder = args.output or Path("runs/prediction")
+    if args.image.resolve() in {(folder / name).resolve() for name in ("mask.png", "overlay.png")}:
+        raise ValueError("Choose a different output folder to avoid overwriting the input photograph")
+    folder.mkdir(parents=True, exist_ok=True)
+    mask.save(folder / "mask.png")
+    Image.composite(overlay, image, mask).save(folder / "overlay.png")
+    print(f"Saved {folder / 'mask.png'} and {folder / 'overlay.png'}")
+
+
 def validate(args):
-    rows = json.loads((args.data / "val.json").read_text(encoding="utf-8"))
-    if bool(args.labels) != (rows[0]["value"] == 170):
-        raise ValueError("DADLPTL uses --labels with the original Labeled Images.zip")
-    paths = list(inputs(args.data, rows))
-    runs = [predict(weights, paths, args.device) for weights in args.weights]
+    rows = read_split(args.data, "val")
+    if any((row["value"] == 170) != bool(args.labels) for row in rows):
+        raise ValueError("Only DADLPTL requires --labels pointing to Labeled Images.zip")
+    paths = [args.data / "raw" / row["image"] for row in rows]
+    if args.weights:
+        runs = [predict(weights, paths, args.device) for weights in args.weights]
+    else:
+        sizes = []
+        for path in paths:
+            with Image.open(path) as photo:
+                sizes.append(photo.size)
+        ids = [row["id"] for row in rows]
+        runs = [load_predictions(path, ids, sizes) for path in args.predictions]
+
     scores = [[] for _ in runs]
     with ZipFile(args.labels) if args.labels else nullcontext() as labels:
         for i, row in enumerate(rows):
             mask = annotation(row, args.data, labels)
+            # DADLPTL images are downsampled for training. Score at native resolution.
             size = mask.target.shape[::-1]
             for run, records in zip(runs, scores):
                 p, box, _ = run[i]
                 records.append(mask.score(restore(p, box, size)))
-    for weights, records in zip(args.weights, scores):
-        summary(weights.name, records)
+    files = args.weights or args.predictions
+    for source, records in zip(files, scores):
+        summary(source, records)
     if len(scores) > 1:
         summary("Mean", [record for run in scores for record in run])
+    if args.output:
+        args.output.mkdir(parents=True, exist_ok=True)
+        with (args.output / "scores.csv").open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["run", "id", "group", *scores[0][0]])
+            for source, records in zip(files, scores):
+                for row, record in zip(rows, records):
+                    writer.writerow([source, row["id"], row["group"], *record.values()])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--weights", type=Path, required=True, nargs="+", help="LiftNet checkpoints")
-    parser.add_argument("--output", type=Path, default=Path("runs/prediction"), help="Directory for mask.png")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--weights", type=Path, nargs="+", help="LiftNet checkpoints")
+    inputs.add_argument("--predictions", type=Path, nargs="+", help="Saved probability maps (.npz)")
+    parser.add_argument("--output", type=Path, help="Save mask.png and overlay.png, or validation scores.csv")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--image", type=Path, help="Single RGB image")
     source.add_argument("--data", type=Path, help="Prepared dataset directory")
     parser.add_argument("--labels", type=Path, help="DADLPTL Labeled Images.zip")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cpu")
     args = parser.parse_args()
-    if args.image and (args.labels or len(args.weights) != 1):
-        parser.error("Use one checkpoint and an RGB image for single-image prediction")
-    if len(set(args.weights)) != len(args.weights):
-        parser.error("Duplicate checkpoint paths")
+    files = args.weights or args.predictions
+    if args.image and (args.labels or len(files) != 1):
+        parser.error("Use one checkpoint or one saved prediction with --image")
+    if len({path.resolve() for path in files}) != len(files):
+        parser.error("Duplicate input paths")
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     cv2.setNumThreads(1)
     cv2.ocl.setUseOpenCL(False)
-    if args.device == "cuda":
-        if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+    if args.weights:
+        try:
+            import torch
+        except ImportError:
+            parser.error("For model inference, install the dependencies in requirements.txt")
+        if args.device == "cuda" and (not torch.cuda.is_available() or not torch.cuda.is_bf16_supported()):
             parser.error("CUDA inference requires BF16 support")
         torch.backends.cudnn.benchmark = False
         torch.backends.cudnn.deterministic = True
         torch.use_deterministic_algorithms(True, warn_only=True)
-    else:
         torch.set_num_threads(min(torch.get_num_threads(), 4))
-    if args.image:
-        p, box, size = predict(args.weights[0], [args.image], args.device)[0]
-        mask = restore(p, box, size)
-        args.output.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(mask.astype(np.uint8) * 255).save(args.output / "mask.png")
-    else:
-        validate(args)
+    try:
+        if args.image:
+            segment(args)
+        else:
+            validate(args)
+    except (OSError, ValueError, KeyError, BadZipFile) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

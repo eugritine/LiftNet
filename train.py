@@ -2,7 +2,6 @@
 
 import argparse
 from dataclasses import asdict
-import hashlib
 import json
 import math
 import os
@@ -11,33 +10,15 @@ import random
 from time import perf_counter
 
 import numpy as np
-from PIL import Image
 import torch
 
+from liftnet.data import batch, load_images, read_split, sha256
 from liftnet.optimization import MicrobatchGraph, TrainingConfig, make_optimizer, sampling_plan
 
 
-def sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
 def read_splits(data: Path):
-    splits = {}
-    for split in ("train", "val"):
-        rows = json.loads((data / f"{split}.json").read_text(encoding="utf-8"))
-        if not rows or any(row["split"] != split for row in rows):
-            raise ValueError(f"Invalid {split} manifest")
-        for row in rows:
-            for key, checksum in (("image", "sha256"), ("mask", "mask_sha256")):
-                path = Path(row[key])
-                if path.is_absolute() or ".." in path.parts or split not in path.parts:
-                    raise ValueError(f"Invalid {split} path: {path}")
-                if sha256(data / "raw" / path) != row[checksum]:
-                    raise ValueError(f"SHA-256 mismatch: {path}")
-        splits[split] = rows
-
-    train, val = splits["train"], splits["val"]
+    train = read_split(data, "train")
+    val = read_split(data, "val")
     for field in ("group", "id", "sha256"):
         if {r[field] for r in train}.intersection(r[field] for r in val):
             raise ValueError(f"Train and validation splits overlap by {field}")
@@ -45,47 +26,10 @@ def read_splits(data: Path):
 
 
 def prepare(raw: Path, rows, size: int, device):
-    """Letterbox RGB images and binary masks, keeping the valid crop for each image."""
-    images = np.empty((len(rows), size, size, 3), dtype=np.uint8)
-    images[:] = (124, 116, 104)
-    masks = np.full((len(rows), size, size), 255, dtype=np.uint8)
-    boxes = []
-    for i, row in enumerate(rows):
-        with Image.open(raw / row["image"]) as image:
-            if image.getexif().get(274, 1) != 1:
-                raise ValueError(f"Expected upright images: {row['image']}")
-            width, height = image.size
-            w, h = (round(side * size / max(width, height)) for side in image.size)
-            x, y = (size - w) // 2, (size - h) // 2
-            crop = np.s_[i, y:y+h, x:x+w]
-            images[crop] = np.asarray(image.convert("RGB").resize((w, h), Image.Resampling.BILINEAR))
-        with Image.open(raw / row["mask"]) as mask:
-            if mask.size != (width, height):
-                raise ValueError(f"Image and mask dimensions differ: {row['id']}")
-            labels = np.asarray(mask.resize((w, h), Image.Resampling.NEAREST))
-            if labels.ndim != 2 or not np.isin(labels, [0, row["value"]]).all():
-                raise ValueError(f"Expected binary class labels: {row['mask']}")
-            masks[crop] = labels == row["value"]
-        boxes.append((x, y, w, h))
-    return torch.as_tensor(images, device=device), torch.as_tensor(masks, device=device), boxes
-
-
-def batch(data, indices, flips=None):
-    images, masks, _ = data
-    x = images[indices].permute(0, 3, 1, 2).float() / 255
-    labels = masks[indices]
-    valid = labels != 255
-    mean = x.new_tensor([0.485, 0.456, 0.406])[None, :, None, None]
-    std = x.new_tensor([0.229, 0.224, 0.225])[None, :, None, None]
-    x = ((x - mean) / std).masked_fill(~valid[:, None], 0)
-    x = x.contiguous(memory_format=torch.channels_last)
-    target, weight = (labels == 1).float(), valid.float()
-    if flips is not None:
-        flip = flips.bool()[:, None, None]
-        x = torch.where(flip[:, None], x.flip(-1), x)
-        target = torch.where(flip, target.flip(-1), target)
-        weight = torch.where(flip, weight.flip(-1), weight)
-    return x.contiguous(), target, weight
+    images = [raw / r["image"] for r in rows]
+    masks = [(raw / r["mask"], r["value"]) for r in rows]
+    tensors, _ = load_images(images, size, device, masks)
+    return tensors
 
 
 def fit(model, data, plan, config, output):
@@ -131,6 +75,8 @@ def predict(model, data, config):
 
 def train(args):
     train_rows, val_rows = read_splits(args.data)
+    if any((row["value"] == 170) != (args.domain == "dad") for row in train_rows + val_rows):
+        raise ValueError(f"Training data does not match --domain {args.domain}")
     config = TrainingConfig()
     settings = {**asdict(config), "optimizer": "AdamW", "scheduler": "CosineAnnealingLR",
                 "augmentation": "hflip", "pretrained_sha256": sha256(args.pretrained)}
@@ -160,7 +106,11 @@ def train(args):
     torch.save(checkpoint, args.output / "checkpoint.pt")
     val_data = prepare(raw, val_rows, config.image_size, "cuda")
     probabilities = predict(model, val_data, config)
-    np.savez_compressed(args.output / "predictions.npz", p=probabilities, boxes=np.asarray(val_data[2]))
+    np.savez_compressed(
+        args.output / "predictions.npz", p=probabilities, boxes=np.asarray(val_data[2]),
+        ids=[row["id"] for row in val_rows], image_sha256=[row["sha256"] for row in val_rows],
+        domain=args.domain, seed=args.seed,
+    )
 
 
 def main():
